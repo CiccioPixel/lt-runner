@@ -12,6 +12,10 @@ on:
       weibo_add:
         type: string
         default: ""
+      versione:
+        # "stabile" (/ripristina) o "ultima" (/riprendi): quale versione del programma usare
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -30,6 +34,16 @@ jobs:
           repository: CiccioPixel/leak-tracker
           token: ${{ secrets.MEM_TOKEN }}
           ref: main
+      # versione buona (11/12): se l'ultima versione del programma va in crash o fallisce le prove per 2 giri di fila,
+      # o con /ripristina da Telegram, il giro usa la copia salvata in stabile/. La memoria del bot non cambia.
+      - name: Versione del programma
+        continue-on-error: true
+        env:
+          VERSIONE: ${{ inputs.versione }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          [ -f versione.py ] && python3 versione.py || echo "versione.py assente: si usa l'ultima"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -51,7 +65,9 @@ jobs:
           path: cache
           key: play-${{ github.run_id }}
           restore-keys: play-
-      - run: python bot.py
+      - name: Giro del bot
+        id: bot
+        run: python bot.py
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -69,9 +85,13 @@ jobs:
           WEIBO_ADD: ${{ inputs.weibo_add }}
           PUBLIC_RUN: "1"
       - name: Salva la memoria
+        # anche se il bot e' andato in errore: la memoria e l'esito del giro (per la versione buona) si salvano sempre
+        if: success() || failure()
         run: |
           git config user.name "leak-tracker-bot"
           git config user.email "leak-tracker-bot@users.noreply.github.com"
+          mkdir -p "$RUNNER_TEMP/codice"
+          for f in bot.py prove_regressione.py browser_worker.py requirements.txt; do [ -f "$f" ] && cp "$f" "$RUNNER_TEMP/codice/"; done
           cp state.json "$RUNNER_TEMP/state.json"; cp registry.json "$RUNNER_TEMP/registry.json"
           [ -f relay/richieste.json ] && cp relay/richieste.json "$RUNNER_TEMP/richieste.json"
           [ -f ultimo_giro.txt ] && cp ultimo_giro.txt "$RUNNER_TEMP/ultimo_giro.txt"
@@ -83,9 +103,12 @@ jobs:
             cp "$RUNNER_TEMP/registry.json" registry.json
             [ -f "$RUNNER_TEMP/richieste.json" ] && mkdir -p relay && cp "$RUNNER_TEMP/richieste.json" relay/richieste.json && git add relay/richieste.json
             git show origin/main:registry.json > "$RUNNER_TEMP/remote.json" 2>/dev/null \
-              && python bot.py --merge-registry "$RUNNER_TEMP/remote.json" registry.json > /dev/null 2>&1
+              && python "$RUNNER_TEMP/codice/bot.py" --merge-registry "$RUNNER_TEMP/remote.json" registry.json > /dev/null 2>&1
             [ -f "$RUNNER_TEMP/ultimo_giro.txt" ] && cp "$RUNNER_TEMP/ultimo_giro.txt" ultimo_giro.txt
             git add state.json registry.json ultimo_giro.txt 2>/dev/null || git add state.json registry.json
+            if [ -f versione.py ]; then
+              python3 versione.py --esito "${{ steps.bot.outcome }}" "$RUNNER_TEMP/codice" "${VERSIONE_USATA:-ultima}" && git add stabile
+            fi
             git diff --cached --quiet && exit 0
             git commit -q -m "Aggiorna memoria [skip ci]"
             git push -q origin HEAD:main && exit 0
